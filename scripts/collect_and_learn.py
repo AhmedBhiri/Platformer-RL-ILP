@@ -63,10 +63,16 @@ def action_to_atom(a: Action) -> str:
         return "jump"
     if a == Action.ATTACK:
         return "attack"
+    # NEW
+    if hasattr(Action, "BLOCK") and a == Action.BLOCK:
+        return "block"
     return str(a).lower().replace(".", "_")
 
 
+# NEW: include BLOCK if present in env.Action
 ACTIONS: List[Action] = [Action.DO_NOTHING, Action.JUMP, Action.ATTACK]
+if hasattr(Action, "BLOCK"):
+    ACTIONS.append(Action.BLOCK)
 
 
 # -----------------------------
@@ -77,6 +83,7 @@ def collect_dataset(
     seed: int,
     max_steps_per_ep: int,
     label_best_action: bool = True,
+    env_kwargs: Dict[str, Any] | None = None,
 ) -> Tuple[List[Tuple[str, str, bool]], Dict[str, Dict[str, Any]]]:
     """
     Returns:
@@ -91,8 +98,17 @@ def collect_dataset(
       - take one random action and label by reward>0 (noisier)
     """
     rng = random.Random(seed)
-    env = PlatformerEnv(seed=seed, length=300, lookahead=10,
-                        p_gap=0.08, p_enemy=0.08)
+
+    # Default env params (projectiles enabled via p_shoot)
+    env_kwargs = env_kwargs or {}
+    env = PlatformerEnv(
+        seed=seed,
+        length=env_kwargs.get("length", 300),
+        lookahead=env_kwargs.get("lookahead", 10),
+        p_gap=env_kwargs.get("p_gap", 0.08),
+        p_enemy=env_kwargs.get("p_enemy", 0.08),
+        p_shoot=env_kwargs.get("p_shoot", 0.02),  # rare by default
+    )
 
     global_state_counter = 0
 
@@ -112,18 +128,20 @@ def collect_dataset(
             od = obs_to_dict(obs)
             enemy_d = dist_value(od.get("enemy_dist"))
             gap_d = dist_value(od.get("gap_dist"))
+            proj_d = dist_value(od.get("projectile_dist"))
             on_ground = bool(od.get("on_ground", False))
 
             bk[state_id] = {
                 "enemy_dist": enemy_d,
                 "gap_dist": gap_d,
+                "projectile_dist": proj_d,
                 "on_ground": on_ground,
             }
 
             if label_best_action:
-                # Try to simulate all actions from the same state
                 rewards: Dict[Action, float] = {}
                 sim_ok = True
+
                 for a in ACTIONS:
                     try:
                         env_sim = copy.deepcopy(env)
@@ -200,52 +218,68 @@ DEFAULT_BIAS = "\n".join(
         "% state feature predicates",
         "body_pred(enemy_dist,2).",
         "body_pred(gap_dist,2).",
+        "body_pred(projectile_dist,2).",
         "body_pred(on_ground,2).",
         "body_pred(near,1).",
         "body_pred(far,1).",
         "body_pred(pit_near,1).",
         "body_pred(enemy_near,1).",
         "body_pred(enemy_attackable,1).",
+        "body_pred(proj_near,1).",
+        "body_pred(proj_attackable,1).",
+        "body_pred(proj_blockable,1).",
         "",
         "% action identity predicates (so Popper can talk about A)",
         "body_pred(is_jump,1).",
         "body_pred(is_do_nothing,1).",
         "body_pred(is_attack,1).",
+        "body_pred(is_block,1).",
         "",
         "% IMPORTANT: Popper expects 1-tuples with a trailing comma",
         "type(good_action,(state,action)).",
         "type(enemy_dist,(state,dist)).",
         "type(gap_dist,(state,dist)).",
+        "type(projectile_dist,(state,dist)).",
         "type(on_ground,(state,bool)).",
         "type(near,(dist,)).",
         "type(far,(dist,)).",
         "type(pit_near,(state,)).",
         "type(enemy_near,(state,)).",
+        "type(enemy_attackable,(state,)).",
+        "type(proj_near,(state,)).",
+        "type(proj_attackable,(state,)).",
+        "type(proj_blockable,(state,)).",
         "type(is_jump,(action,)).",
         "type(is_do_nothing,(action,)).",
         "type(is_attack,(action,)).",
-        "type(enemy_attackable,(state,)).",
+        "type(is_block,(action,)).",
         "",
         "direction(good_action,(in,in)).",
         "direction(enemy_dist,(in,out)).",
         "direction(gap_dist,(in,out)).",
+        "direction(projectile_dist,(in,out)).",
         "direction(on_ground,(in,out)).",
         "direction(near,(in,)).",
         "direction(far,(in,)).",
         "direction(pit_near,(in,)).",
         "direction(enemy_near,(in,)).",
+        "direction(enemy_attackable,(in,)).",
+        "direction(proj_near,(in,)).",
+        "direction(proj_attackable,(in,)).",
+        "direction(proj_blockable,(in,)).",
         "direction(is_jump,(in,)).",
         "direction(is_do_nothing,(in,)).",
         "direction(is_attack,(in,)).",
-        "direction(enemy_attackable,(in,)).",
+        "direction(is_block,(in,)).",
         "",
         "% declare allowed action constants",
         "action(do_nothing).",
         "action(jump).",
         "action(attack).",
+        "action(block).",
         "",
-        "max_body(4).",
-        "max_vars(6).",
+        "max_body(5).",
+        "max_vars(7).",
         "",
     ]
 ) + "\n"
@@ -263,7 +297,6 @@ def write_task(
     # bias.pl
     bias_pl = out_dir / "bias.pl"
     if bias_path is not None:
-        # copy external bias into task dir
         text = Path(bias_path).read_text()
         if overwrite_bias or not bias_pl.exists():
             bias_pl.write_text(text)
@@ -287,13 +320,20 @@ def write_task(
         "",
         ":- discontiguous enemy_dist/2.",
         ":- discontiguous gap_dist/2.",
+        ":- discontiguous projectile_dist/2.",
         ":- discontiguous on_ground/2.",
+        "",
         ":- discontiguous is_jump/1.",
         ":- discontiguous is_do_nothing/1.",
         ":- discontiguous is_attack/1.",
+        ":- discontiguous is_block/1.",
+        "",
         ":- discontiguous pit_near/1.",
         ":- discontiguous enemy_near/1.",
         ":- discontiguous enemy_attackable/1.",
+        ":- discontiguous proj_near/1.",
+        ":- discontiguous proj_attackable/1.",
+        ":- discontiguous proj_blockable/1.",
         "",
         "% distance buckets",
         "near(D) :- integer(D), D =< 3.",
@@ -303,27 +343,31 @@ def write_task(
         "pit_near(S) :- gap_dist(S,D), near(D).",
         "enemy_near(S) :- enemy_dist(S,D), near(D).",
         "enemy_attackable(S) :- enemy_dist(S,1).",
+        "proj_near(S) :- projectile_dist(S,D), near(D).",
+        "% 'attackable' kept for compatibility, but it means 'at distance 1'",
+        "proj_attackable(S) :- projectile_dist(S,1).",
+        "proj_blockable(S) :- projectile_dist(S,1).",
         "",
         "% action identity facts",
         "is_jump(jump).",
         "is_do_nothing(do_nothing).",
         "is_attack(attack).",
+        "is_block(block).",
         "",
-
     ]
 
-    # IMPORTANT FIX:
-    # Do NOT emit enemy_dist/gap_dist facts when nothing is in view.
-    # Previously you wrote enemy_dist(S,99). gap_dist(S,99). for "none",
-    # which makes enemy_dist/2 and gap_dist/2 true for ALL states.
+    # IMPORTANT: do NOT emit *_dist(S,99) facts when nothing is in view.
     for sid, feats in bk.items():
         ed = feats["enemy_dist"]
         gd = feats["gap_dist"]
+        pd = feats["projectile_dist"]
 
         if ed != 99:
             lines.append(f"enemy_dist({sid},{ed}).")
         if gd != 99:
             lines.append(f"gap_dist({sid},{gd}).")
+        if pd != 99:
+            lines.append(f"projectile_dist({sid},{pd}).")
 
         lines.append(
             f"on_ground({sid},{'true' if feats['on_ground'] else 'false'}).")
@@ -379,16 +423,11 @@ def main() -> None:
     ap.add_argument("--overwrite_bias", action="store_true",
                     help="Overwrite ilp/bias.pl if it exists")
 
-    ap.add_argument(
-        "--label_best_action",
-        action="store_true",
-        help="Label positives as the best immediate-reward action(s) per state (recommended).",
-    )
-    ap.add_argument(
-        "--no_label_best_action",
-        action="store_true",
-        help="Disable best-action labeling and use reward>0 for one random action per state (noisier).",
-    )
+    ap.add_argument("--p_shoot", type=float, default=0.02,
+                    help="Enemy shooting probability per step when enemy is in view.")
+
+    ap.add_argument("--label_best_action", action="store_true")
+    ap.add_argument("--no_label_best_action", action="store_true")
 
     ap.add_argument("--run_popper", action="store_true")
     ap.add_argument("--noisy", action="store_true",
@@ -409,6 +448,7 @@ def main() -> None:
         seed=args.seed,
         max_steps_per_ep=args.max_steps,
         label_best_action=label_best,
+        env_kwargs={"p_shoot": args.p_shoot},
     )
 
     bias_path = Path(args.bias) if args.bias else None
